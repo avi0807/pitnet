@@ -1,0 +1,16 @@
+-r requirements.txt
+
+# Testing
+pytest>=8.2
+pytest-cov>=5.0
+
+# Linting / formatting
+ruff>=0.5
+black>=24.4
+
+# Notebooks / exploration
+jupyterlab>=4.2
+ipykernel>=6.29
+
+# Benchmarking
+fvcore>=0.1.5            # FLOP counter for model.py

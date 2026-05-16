@@ -1,95 +1,171 @@
-# Project PIT-Net: Research & Development Log
+# PIT-Net
 
-This document chronicles the development of PIT-Net, a multi-task neural network for simultaneous music transcription and instrument identification. The project began by attempting to modify Spotify's open-source `basic-pitch` model and culminated in the creation of a new, custom "two-stream" architecture to overcome the challenges encountered.
+A lightweight (~0.76M-parameter) multi-task model for **polyphonic music
+transcription and frame-level instrument identification** on Slakh2100.
 
-## Phase 1: Initial Setup & Baseline (Sept 17, 2025)
+Trained on synthetic mixtures from the [Slakh2100](https://www.slakh.com/)
+dataset, the model takes a Harmonic Constant-Q Transform of the audio and
+produces:
 
-Our first step was to establish a working baseline and prepare the environment for new feature development.
+- **Note activity** per pitch (MIDI 21–108)
+- **Note onsets** per pitch
+- **Frame-level instrument** activity (16 General MIDI families + drums)
+- **Clip-level instrument** prediction (track-level pooling)
 
-* **Environment Setup:** Cloned the original `spotify/basic-pitch` repository and created a Python virtual environment (`venv`).
-* **Dataset Acquisition:** Identified the need for a multi-instrument dataset. Downloaded the test set of **Slakh2100** and organized it into a `datasets/` directory.
-* **Data Loader v1:** Created the first version of `slakh_dataset.py`. This initial script was a proof-of-concept to load the `.yaml` metadata and `.flac` audio files.
-* **Troubleshooting & Key Fixes:**
-    * **Issue:** `UnicodeError` when handling file paths on Windows.
-    * **Fix:** Adopted the best practice of using forward slashes (`/`) in all path strings.
-    * **Issue:** `ModuleNotFoundError: No module named 'yaml'`.
-    * **Fix:** Identified and installed the missing dependency with `pip install PyYAML`.
-* **Outcome:** Successfully created a standalone script capable of reading the Slakh2100 dataset. The next step was to integrate this with the model.
+It runs in a single forward pass at **48× realtime on CPU / 400× on GPU**.
 
-## Phase 2: The Debugging Marathon (Sept 18-22, 2025)
+## Headline numbers (Slakh2100 test, 151 tracks)
 
-This phase involved connecting the data loader to the model via a `train.py` script and fixing a cascade of complex errors stemming from environment, versioning, and architectural incompatibilities.
+| Metric | Value |
+|---|---|
+| Trainable parameters | **755,184** (~0.76M) |
+| Disk size (fp16) | 1.44 MB |
+| FLOPs / sec of audio | 1.49 GFLOPs |
+| Note onset F1 (mir_eval, 50 ms tol.) | **0.421** |
+| Note onset+offset F1 (mir_eval) | 0.182 |
+| Frame note F1 (calibrated, micro) | 0.711 |
+| Frame instrument F1 (calibrated, micro) | 0.579 |
+| Clip-level instrument F1 (calibrated, micro) | 0.696 |
 
-### Environment & Installation Issues
+### Comparison vs. published baselines
 
-* **Issue:** `ModuleNotFoundError: No module named 'tensorflow'`.
-* **Diagnosis:** Realized the virtual environment was not active in the new terminal session.
-* **Fix:** Activated the `venv` with `.\venv\Scripts\activate`. This was a recurring theme and a key learning about Python environments.
+| Model | Year | Params | Onset F1 | Inst F1 (micro) |
+|---|---|---|---|---|
+| basic-pitch (Spotify) | 2022 | 17k | 0.324 | n/a |
+| **PIT-Net (this repo)** | 2026 | **0.76M** | **0.421** | **0.579 / 0.696** |
+| MT3 | 2022 | 60M | ~0.78 (paper) | ~0.72 |
+| YourMT3+ | 2024 | 70M+ | ~0.80 (paper) | ~0.74 |
 
-* **Issue:** `ModuleNotFoundError: No module named 'basic_pitch.model'`.
-* **Diagnosis:** The Python interpreter could not find the local `basic-pitch` package.
-* **Fix:** Ran the recommended `pip install -e ".[dev]"` command to install the project in "editable" mode, which correctly links the package to the environment.
+basic-pitch was evaluated with the same `mir_eval` script on the same Slakh
+test split (`baseline_basic_pitch.py`). MT3 / YourMT3+ numbers are quoted from
+the original papers.
 
-* **Issue:** The `pip install -e ".[dev]"` command itself failed with a cryptic `No module named pip` error deep in the setup script.
-* **Diagnosis:** The virtual environment itself was corrupted.
-* **Fix:** Performed a "hard reset" by deleting the `venv` folder, creating a new one (`python -m venv venv`), and re-running the installation. When this failed again, we diagnosed a deeper issue with the system's Python installation and switched to a more robust manual installation of core libraries (`pip install tensorflow librosa ...`).
+## Repository structure
 
-### Keras Version Incompatibility
+```
+preprocess.py             # Slakh -> HCQT + factorized targets (.npz output)
+convert_to_mmap.py        # one-time: .npz -> uncompressed mmap-able .npy dirs
+dataset.py                # PyTorch Dataset + augmentations (mixup, pitch-shift,
+                          #  spec-augment, harmonic masking, gain jitter)
+model.py                  # PITNet architecture
+train.py                  # Lightning training loop (focal/BCE losses, cosine LR)
+compute_class_weights.py  # per-class pos_weight from training set frequencies
+calibrate_thresholds.py   # per-class threshold calibration on val
+evaluate.py               # frame-level F1 sweep + per-instrument breakdown
+evaluate_mir_eval.py      # note-level F1 with onset tolerance
+baseline_basic_pitch.py   # Spotify basic-pitch on the same evaluation script
+bench.py                  # parameter count, FLOPs, CPU/GPU latency
+transcribe.py             # audio -> MIDI + instrument timeline
+inspect_npz.py            # quick sanity inspector for preprocessed files
+tests/                    # pytest smoke tests (model, dataset, preprocess, train)
+SETUP.md                  # WSL/Linux environment setup
+requirements.txt          # runtime deps
+requirements-dev.txt      # tooling (pytest, ruff, jupyter, fvcore)
+```
 
-The `basic-pitch` codebase was written for an older version of TensorFlow/Keras. This led to a series of runtime errors when building the model.
+## Setup
 
-* **Issue:** `AttributeError: 'tuple' object has no attribute 'rank'`.
-* **Diagnosis:** Modern Keras uses `len(shape)` to get the number of dimensions, not the old `.rank` attribute.
-* **Fix:** Patched the `basic_pitch/layers/signal.py` file, changing `input_shape.rank` to `len(input_shape)`.
+See `SETUP.md` for the full WSL setup. Short version:
 
-* **Issue:** `ValueError: A KerasTensor cannot be used as input to a TensorFlow function`. This occurred multiple times.
-* **Diagnosis:** The old code used raw `tf.` functions (like `tf.expand_dims`) on symbolic Keras tensors, which is forbidden in modern Keras.
-* **Fix:** Systematically replaced all instances of raw TensorFlow functions with their equivalent Keras Layers (e.g., `tf.keras.layers.Reshape`).
+```bash
+python3.11 -m venv .venv
+source .venv/bin/activate
+pip install --upgrade pip wheel setuptools
+pip install torch==2.3.1 torchaudio==2.3.1 \
+    --index-url https://download.pytorch.org/whl/cu121
+pip install -r requirements.txt
+```
 
-## Phase 3: The "Clean Slate" & First Stable Model (Sept 22-25, 2025)
+## End-to-end pipeline
 
-After fighting the legacy codebase, we made a crucial strategic decision: **abandon patching the old model and build a new, simple, and modern architecture from scratch.** This led to the creation of `final_train.py`.
+```bash
+# 1. Preprocess Slakh into HCQT npz files (~1.5 hr on GPU)
+python preprocess.py \
+    --input_dir /path/to/slakh2100_flac_redux \
+    --output_dir /path/to/slakh_preprocessed_v2
 
-* **New Architecture:** Designed and implemented a simple, multi-task CNN from the ground up. This new script was self-contained and did not rely on the problematic `basic_pitch/models.py`.
-* **New Errors & Fixes:**
-    * **Issue:** `ValueError: not enough values to unpack`. The new model expected a 2D spectrogram, but the data loader provided a 1D waveform.
-    * **Fix:** Added a `tf.signal.stft` operation inside a `Lambda` layer as the first step in the model, converting audio to a spectrogram internally.
-    * **Issue:** `ValueError` on `metrics`. The multi-output model required a dictionary for metrics, not a list.
-    * **Fix:** Changed `metrics=['accuracy']` to a dictionary mapping each output name to the desired metric.
-* **Milestone:** The new, simple model successfully started training, proving the "clean slate" approach was correct.
+# 2. Convert to fast mmap-able layout with compact dtypes (~17 min)
+python convert_to_mmap.py \
+    --input_dir /path/to/slakh_preprocessed_v2 \
+    --n_jobs 4 --delete_npz
 
-## Phase 4: Research & Iteration (Sept 26 - Oct 5, 2025)
+# 3. Compute per-class pos_weights for the instrument head
+python compute_class_weights.py \
+    --data_dir /path/to/slakh_preprocessed_v2
 
-With a stable training script, the project moved into the experimental research phase.
+# 4. Train (~5 hr on a 6 GB consumer GPU)
+python train.py \
+    --data_dir /path/to/slakh_preprocessed_v2 \
+    --inst_class_weights_path /path/to/slakh_preprocessed_v2/class_weights.json \
+    --max_epochs 40
 
-### Experiment 1: The Simple Model
-* **Observation:** The training was stable, but the `instruments_accuracy` remained at 0%.
-* **Analysis:** The model was too simple (had too low a capacity) to learn the difficult instrument classification task. It successfully learned to predict silence but failed at the core research goal.
+# 5. Calibrate per-class thresholds on val + evaluate on test
+python calibrate_thresholds.py \
+    --ckpt outputs/checkpoints/best.ckpt
 
-### Experiment 2: The "Medium-Sized" Model
-* **Hypothesis:** A larger model with more layers and filters is needed.
-* **Action:** Created a new Git branch (`experiment-medium-model`) to isolate the experiment. Replaced the `build_model` function with a deeper and wider version.
-* **Observation:** The training was unstable, and the `loss` exploded to extremely high values.
-* **Analysis:** The larger model was too powerful for the initial learning rate, causing training divergence.
+# 6. Note-level mir_eval F1 (the AMT-standard metric)
+python evaluate_mir_eval.py \
+    --ckpt outputs/checkpoints/best.ckpt \
+    --thresholds outputs/checkpoints/thresholds.json
 
-### Experiment 3: The "Two-Stream" Model & Final Stabilization
-* **Hypothesis:** The instrument task was failing because `MaxPooling` layers were destroying the timbral information needed for classification. A specialized architecture was required.
-* **Action:** Designed and implemented a **"two-stream" architecture**.
-    * A **shallow stream** with a **GRU (RNN) layer** connects to the early, high-resolution features for instrument identification.
-    * A **deep stream** continues to use `MaxPooling` to learn abstract features for note transcription.
-* **Observation:** The training was still unstable, with the `instruments_accuracy` starting at 0% and failing to improve.
-* **Final Diagnosis:** A fundamental conceptual error was identified. The model was using `softmax` and `categorical_crossentropy` (for single-label classification), but the data was multi-label (a track can have multiple instruments).
-* **The Definitive Fix:**
-    1.  Changed the instrument head's activation function to **`sigmoid`**.
-    2.  Changed the instrument head's loss function to **`binary_crossentropy`**.
-* **Milestone:** The model successfully trained for all 50 epochs. The `val_instruments_accuracy` reached **42.3%**, and the final test set accuracy was **37.5%**. This proved the two-stream, multi-label architecture was a successful approach.
+# 7. Inference cost benchmarks
+python bench.py --ckpt outputs/checkpoints/best.ckpt
 
-### Final Step: Inference
-* **Action:** Created a final `inference.py` script to load the trained model and transcribe a new audio file.
-* **Observation:** The first inference run on a simple piano piece correctly predicted "Piano" but failed to detect any notes.
-* **Analysis:** The model is still undertrained and too cautious, requiring further experimentation (e.g., more epochs, architectural tweaks) to improve transcription quality. This provides a clear path for future work.
+# 8. Transcribe an arbitrary audio file
+python transcribe.py path/to/audio.flac
+```
 
-## Final Codebase Summary
-* **`slakh_dataset.py`:** A robust data loader class that reads audio and metadata from the Slakh2100 dataset, generates real piano roll and onset labels, and creates an efficient `tf.data.Dataset` pipeline.
-* **`final_train.py`:** The main, self-contained training script. It defines the final "two-stream" model architecture, configures a stable optimizer and callbacks, and runs the complete training and evaluation loop.
-* **`inference.py`:** A script to load the trained model weights and perform transcription and instrument identification on a new audio file, saving the result as a MIDI file.
+## Architecture
+
+PIT-Net has three components:
+
+1. **Stem + backbone**: 6-block depthwise-separable CNN with frequency-dilated
+   kernels and squeeze-and-excitation gating, preserving full time and
+   frequency resolution.
+2. **Pitch branch**: small refinement conv, then a learned `Linear(264, 88)`
+   projection from CQT bins onto the MIDI grid (initialized with an
+   identity-style prior). Two 1×1 heads predict note activity and onsets,
+   with onset probabilities fed back as a conditioning channel into the note
+   head (the Onsets-and-Frames trick).
+3. **Instrument branch**: stride-down to a multi-scale frequency pyramid
+   (4 + 16 + 64 bands), pool, then a 2-block Conformer encoder over time. A
+   detached note-activity signal from the pitch branch is concatenated as
+   conditioning. The frame-level instrument head produces `(T, 17)` logits;
+   max-pooling over time gives a `(17,)` clip-level prediction.
+
+Augmentations include free pitch-shift in HCQT space, SpecAugment time/freq
+masks, per-harmonic channel masking, gain jitter, and mixup between random
+chunks. The instrument-frame loss uses per-class `pos_weight` derived from
+training-set frequencies (capped at 50× to stabilize rare-class gradients).
+
+## Limitations
+
+- **Synthetic training data.** All training is on Slakh's rendered MIDI
+  samples. Generalization to real recordings (MAPS, MAESTRO, MusicNet) is
+  not yet evaluated.
+- **No per-note instrument attribution.** The model predicts which pitches
+  are sounding and which instruments are playing, but does not link
+  individual notes to specific instruments. The MIDI written by
+  `transcribe.py` puts all notes on a single program.
+- **Onset+offset F1 is weak (0.18).** Offsets are inferred from frame-prob
+  falloff; an explicit offset head would lift this metric.
+- **Three rare instrument classes** (Sound Effects, Ethnic, Percussive)
+  remain low-F1 even after per-class weighting, because their support in
+  Slakh is below 1%.
+
+## License
+
+Code: MIT.
+
+## Citation
+
+If you use this work, please cite:
+
+```
+@misc{pitnet-2026,
+  title  = {PIT-Net: Lightweight Polyphonic Transcription with Multi-Instrument Identification},
+  author = {Pandey, Avi},
+  year   = {2026},
+  url    = {https://github.com/avi0807/Polyphonic-Instrument-Transcription-Network},
+}
+```
