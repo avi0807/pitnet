@@ -31,9 +31,10 @@ def test_forward_shapes_default_config():
     x = torch.randn(2, N_HARMONICS, 64, N_BINS)
     with torch.inference_mode():
         out = model(x)
-    assert set(out.keys()) == {"note", "onset", "instrument", "instrument_clip"}
+    assert set(out.keys()) == {"note", "onset", "offset", "instrument", "instrument_clip"}
     assert out["note"].shape == (2, 64, N_PITCHES)
     assert out["onset"].shape == (2, 64, N_PITCHES)
+    assert out["offset"].shape == (2, 64, N_PITCHES)
     assert out["instrument"].shape == (2, 64, N_INSTRUMENTS)
     assert out["instrument_clip"].shape == (2, N_INSTRUMENTS)
     for v in out.values():
@@ -49,6 +50,7 @@ def test_handles_variable_time_dimension():
             out = model(x)
         assert out["note"].shape == (1, T, N_PITCHES)
         assert out["onset"].shape == (1, T, N_PITCHES)
+        assert out["offset"].shape == (1, T, N_PITCHES)
         assert out["instrument"].shape == (1, T, N_INSTRUMENTS)
         assert out["instrument_clip"].shape == (1, N_INSTRUMENTS)
 
@@ -80,6 +82,7 @@ def test_backward_pass_runs_and_grads_flow():
     x = torch.randn(2, N_HARMONICS, 32, N_BINS, requires_grad=False)
     target_note = torch.zeros(2, 32, N_PITCHES)
     target_onset = torch.zeros(2, 32, N_PITCHES)
+    target_offset = torch.zeros(2, 32, N_PITCHES)
     target_inst = torch.zeros(2, 32, N_INSTRUMENTS)
     target_clip = torch.zeros(2, N_INSTRUMENTS)
 
@@ -87,6 +90,7 @@ def test_backward_pass_runs_and_grads_flow():
     bce = torch.nn.BCEWithLogitsLoss()
     loss = (bce(out["note"], target_note)
             + bce(out["onset"], target_onset)
+            + bce(out["offset"], target_offset)
             + bce(out["instrument"], target_inst)
             + bce(out["instrument_clip"], target_clip))
     loss.backward()

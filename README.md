@@ -18,21 +18,21 @@ It runs in a single forward pass at **48× realtime on CPU / 400× on GPU**.
 
 | Metric | Value |
 |---|---|
-| Trainable parameters | **755,184** (~0.76M) |
+| Trainable parameters | **755,217** (~0.76M) |
 | Disk size (fp16) | 1.44 MB |
 | FLOPs / sec of audio | 1.49 GFLOPs |
-| Note onset F1 (mir_eval, 50 ms tol.) | **0.421** |
-| Note onset+offset F1 (mir_eval) | 0.182 |
-| Frame note F1 (calibrated, micro) | 0.711 |
-| Frame instrument F1 (calibrated, micro) | 0.579 |
-| Clip-level instrument F1 (calibrated, micro) | 0.696 |
+| Note onset F1 (mir_eval, 50 ms tol.) | **0.447** |
+| Note onset+offset F1 (mir_eval) | 0.202 |
+| Frame note F1 (calibrated, micro) | 0.710 |
+| Frame instrument F1 (calibrated, micro) | 0.665 |
+| Clip-level instrument F1 (calibrated, micro) | 0.753 |
 
 ### Comparison vs. published baselines
 
 | Model | Year | Params | Onset F1 | Inst F1 (micro) |
 |---|---|---|---|---|
 | basic-pitch (Spotify) | 2022 | 17k | 0.324 | n/a |
-| **PIT-Net (this repo)** | 2026 | **0.76M** | **0.421** | **0.579 / 0.696** |
+| **PIT-Net (this repo)** | 2026 | **0.76M** | **0.447** | **0.665 / 0.753** |
 | MT3 | 2022 | 60M | ~0.78 (paper) | ~0.72 |
 | YourMT3+ | 2024 | 70M+ | ~0.80 (paper) | ~0.74 |
 
@@ -147,8 +147,11 @@ training-set frequencies (capped at 50× to stabilize rare-class gradients).
   are sounding and which instruments are playing, but does not link
   individual notes to specific instruments. The MIDI written by
   `transcribe.py` puts all notes on a single program.
-- **Onset+offset F1 is weak (0.18).** Offsets are inferred from frame-prob
-  falloff; an explicit offset head would lift this metric.
+- **Onset+offset F1 is weak (0.20).** The model includes a dedicated
+  offset head, but at decode time we use a frame-prob falloff strategy —
+  the offset head's broader, lower-confidence predictions did not improve
+  note-event F1 over the frame-falloff baseline (see `evaluate_mir_eval.py
+  --decoder ...` for the ablation).
 - **Three rare instrument classes** (Sound Effects, Ethnic, Percussive)
   remain low-F1 even after per-class weighting, because their support in
   Slakh is below 1%.

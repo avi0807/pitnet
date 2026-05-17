@@ -103,6 +103,7 @@ def predict_audio(
     dict with float32 arrays:
         note            : (T, 88)
         onset           : (T, 88)
+        offset          : (T, 88)
         instrument      : (T, 17)
         instrument_clip : (17,)
     """
@@ -116,6 +117,7 @@ def predict_audio(
     # 2. Allocate outputs.
     note_p = np.zeros((T, N_PITCHES), dtype=np.float32)
     onset_p = np.zeros((T, N_PITCHES), dtype=np.float32)
+    offset_p = np.zeros((T, N_PITCHES), dtype=np.float32)
     inst_p = np.zeros((T, N_INSTRUMENTS), dtype=np.float32)
     weight = np.zeros((T,), dtype=np.float32)
     inst_clip_logits_max = -np.inf * np.ones(N_INSTRUMENTS, dtype=np.float32)
@@ -140,6 +142,8 @@ def predict_audio(
 
         chunk_note = torch.sigmoid(out["note"]).float().cpu().numpy()[0]
         chunk_onset = torch.sigmoid(out["onset"]).float().cpu().numpy()[0]
+        chunk_offset = (torch.sigmoid(out["offset"]).float().cpu().numpy()[0]
+                        if "offset" in out else None)
         chunk_inst = torch.sigmoid(out["instrument"]).float().cpu().numpy()[0]
         # Track-level: aggregate via max of clip_logits across chunks.
         clip_logits = out["instrument_clip"].float().cpu().numpy()[0]
@@ -159,6 +163,8 @@ def predict_audio(
 
         note_p[s:e] += chunk_note * w[:, None]
         onset_p[s:e] += chunk_onset * w[:, None]
+        if chunk_offset is not None:
+            offset_p[s:e] += chunk_offset * w[:, None]
         inst_p[s:e] += chunk_inst * w[:, None]
         weight[s:e] += w
 
@@ -166,6 +172,7 @@ def predict_audio(
     weight = np.maximum(weight, 1e-6)
     note_p /= weight[:, None]
     onset_p /= weight[:, None]
+    offset_p /= weight[:, None]
     inst_p /= weight[:, None]
 
     # Clip-level: convert pooled logits to probability.
@@ -174,6 +181,7 @@ def predict_audio(
     return {
         "note": note_p,
         "onset": onset_p,
+        "offset": offset_p,
         "instrument": inst_p,
         "instrument_clip": inst_clip_p,
     }
@@ -372,6 +380,13 @@ def main() -> int:
     ap.add_argument("--smooth_window", type=int, default=21,
                     help="Median filter (frames) on instrument probs (~0.5 sec).")
     ap.add_argument("--min_inst_segment_frames", type=int, default=11)
+    ap.add_argument("--note_smooth_window", type=int, default=0,
+                    help="Median filter (frames) on note_probs before offset "
+                         "detection. Off by default (didn't help on Slakh).")
+    ap.add_argument("--decoder", choices=("auto", "offset_head", "frame_falloff", "hybrid"),
+                    default="frame_falloff",
+                    help="Note end detection. 'frame_falloff' (default) is the "
+                         "production decoder; offset-head variants are kept for ablation.")
     args = ap.parse_args()
 
     audio_path = Path(args.audio)
@@ -393,8 +408,17 @@ def main() -> int:
               "Run calibrate_thresholds.py first.", file=sys.stderr)
         return 1
     thresholds = json.loads(thr_path.read_text())
-    note_thr = float(thresholds["note"])
-    onset_thr = float(thresholds["onset"])
+    note_thr_raw = thresholds["note"]
+    onset_thr_raw = thresholds["onset"]
+    note_thr = (np.asarray(note_thr_raw, dtype=np.float32)
+                if isinstance(note_thr_raw, list) else float(note_thr_raw))
+    onset_thr = (np.asarray(onset_thr_raw, dtype=np.float32)
+                 if isinstance(onset_thr_raw, list) else float(onset_thr_raw))
+    offset_thr = None
+    if "offset" in thresholds and thresholds["offset"] is not None:
+        off_raw = thresholds["offset"]
+        offset_thr = (np.asarray(off_raw, dtype=np.float32)
+                      if isinstance(off_raw, list) else float(off_raw))
     inst_thrs = np.asarray(thresholds["instrument"], dtype=np.float32)
 
     print(f"Loading {ckpt}")
@@ -431,6 +455,10 @@ def main() -> int:
         min_off_frames=cfg.note_min_off_frames,
         frames_per_sec=frames_per_sec,
         fmin_midi=pcfg.fmin_midi,
+        note_smooth_window=args.note_smooth_window,
+        offset_probs=out["offset"] if offset_thr is not None else None,
+        offset_thr=offset_thr,
+        decoder_mode=args.decoder,
     )
 
     # Decode instruments.

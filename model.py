@@ -331,6 +331,10 @@ class PITNet(nn.Module):
         # Onset predicts directly from pitch features.
         self.onset_head = nn.Conv2d(cfg.pitch_refine_channels, 1, kernel_size=1)
 
+        # Offset predicts directly from pitch features (parallel to onset).
+        # Replaces the brittle frame-prob falloff for note end detection.
+        self.offset_head = nn.Conv2d(cfg.pitch_refine_channels, 1, kernel_size=1)
+
         # Note head consumes pitch features + (detached) onset probabilities
         # as an extra channel — Onsets-and-Frames conditioning.
         self.note_head = nn.Conv2d(cfg.pitch_refine_channels + 1, 1, kernel_size=1)
@@ -444,6 +448,7 @@ class PITNet(nn.Module):
         p = self.freq_to_pitch(p)                        # (B, Cp, T, 88)
 
         onset_logits = self.onset_head(p).squeeze(1)     # (B, T, 88)
+        offset_logits = self.offset_head(p).squeeze(1)   # (B, T, 88)
 
         # Onsets-and-Frames conditioning: append detached onset probs as a
         # channel into the note head so frames know where notes start.
@@ -475,6 +480,7 @@ class PITNet(nn.Module):
         return {
             "note": note_logits,
             "onset": onset_logits,
+            "offset": offset_logits,
             "instrument": inst_logits,
             "instrument_clip": inst_clip_logits,
         }
@@ -496,7 +502,8 @@ def parameter_breakdown(model: PITNet) -> str:
     rows = []
     for name in (
         "stem", "backbone",
-        "pitch_refine", "freq_to_pitch", "onset_head", "note_head",
+        "pitch_refine", "freq_to_pitch",
+        "onset_head", "offset_head", "note_head",
         "inst_proj", "inst_pool_collapse", "inst_note_inject",
         "inst_blocks", "inst_head",
     ):

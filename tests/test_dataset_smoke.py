@@ -44,15 +44,18 @@ def _make_fake_track(path: Path, T: int = 600, pitch_idx: int = 39) -> None:
 
     note = np.zeros((T, N_PITCHES), dtype=np.float32)
     onset = np.zeros((T, N_PITCHES), dtype=np.float32)
+    offset = np.zeros((T, N_PITCHES), dtype=np.float32)
     inst = np.zeros((T, N_INSTRUMENTS), dtype=np.float32)
 
     note[:, pitch_idx] = 1.0
     onset[0, pitch_idx] = 1.0
+    offset[T - 1, pitch_idx] = 1.0
     inst[:, 0] = 1.0  # piano family
 
     np.savez_compressed(
         path, hcqt=hcqt,
-        note_targets=note, onset_targets=onset, instrument_targets=inst,
+        note_targets=note, onset_targets=onset,
+        offset_targets=offset, instrument_targets=inst,
     )
 
 
@@ -88,6 +91,7 @@ def test_train_item_shapes_and_normalization(tmp_path):
     assert sample["hcqt"].shape == (N_HARMONICS, 128, N_BINS)
     assert sample["note"].shape == (128, N_PITCHES)
     assert sample["onset"].shape == (128, N_PITCHES)
+    assert sample["offset"].shape == (128, N_PITCHES)
     assert sample["instrument"].shape == (128, N_INSTRUMENTS)
     assert sample["instrument_clip"].shape == (N_INSTRUMENTS,)
     for v in sample.values():
@@ -95,8 +99,9 @@ def test_train_item_shapes_and_normalization(tmp_path):
     # After z-score with mean=-50, std=10 on values in [-80, -30],
     # the rough range is [-3, +2].
     assert sample["hcqt"].abs().max() < 5.0
-    # Track-level instrument target should match union over time of frame target.
-    expected = (sample["instrument"].max(dim=0).values > 0.5).float()
+    # Track-level instrument target should match max over time of the frame target.
+    # (No mixup in this test, so the targets are still binary 0/1.)
+    expected = sample["instrument"].max(dim=0).values.float()
     assert torch.equal(sample["instrument_clip"], expected)
 
 
@@ -133,15 +138,18 @@ def test_pitch_shift_translates_labels_in_lockstep():
     T, P, F, C = 8, N_PITCHES, N_BINS, N_HARMONICS
     note = np.zeros((T, P), dtype=np.float32)
     onset = np.zeros((T, P), dtype=np.float32)
+    offset = np.zeros((T, P), dtype=np.float32)
     note[:, 40] = 1.0
     onset[0, 40] = 1.0
+    offset[T - 1, 40] = 1.0
     hcqt = np.full((T, F, C), fill_value=-30.0, dtype=np.float32)  # nonzero baseline
     hcqt[:, 40 * 3 + 1, :] = -10.0                                 # active bin = 121
 
-    h2, n2, o2 = _pitch_shift(hcqt, note, onset, semitones=2)
+    h2, n2, o2, off2 = _pitch_shift(hcqt, note, onset, offset, semitones=2)
     # Pitch index moved up by 2; freq bin moved by 2 * 3 = 6.
     assert n2[:, 42].sum() == T
     assert o2[0, 42] == 1.0
+    assert off2[T - 1, 42] == 1.0
     assert n2[:, 40].sum() == 0
     # The active bin carried from 121 -> 127.
     assert h2[0, 42 * 3 + 1, 0] == -10.0
@@ -167,6 +175,7 @@ def test_data_module_and_loader_run_one_batch(tmp_path):
     assert batch["hcqt"].shape == (2, N_HARMONICS, 128, N_BINS)
     assert batch["note"].shape == (2, 128, N_PITCHES)
     assert batch["onset"].shape == (2, 128, N_PITCHES)
+    assert batch["offset"].shape == (2, 128, N_PITCHES)
     assert batch["instrument"].shape == (2, 128, N_INSTRUMENTS)
     assert batch["instrument_clip"].shape == (2, N_INSTRUMENTS)
 
@@ -185,13 +194,15 @@ def test_mixup_combines_two_chunks(tmp_path):
                 .astype(np.float32))
             note = np.zeros((T, N_PITCHES), dtype=np.float32)
             onset = np.zeros((T, N_PITCHES), dtype=np.float32)
+            offset = np.zeros((T, N_PITCHES), dtype=np.float32)
             inst = np.zeros((T, N_INSTRUMENTS), dtype=np.float32)
             note[:, 39 + i] = 1.0
             onset[0, 39 + i] = 1.0
+            offset[T - 1, 39 + i] = 1.0
             inst[:, i % N_INSTRUMENTS] = 1.0
             np.savez_compressed(d / f"Track{i:05d}.npz", hcqt=hcqt,
                                 note_targets=note, onset_targets=onset,
-                                instrument_targets=inst)
+                                offset_targets=offset, instrument_targets=inst)
     (tmp_path / "stats.json").write_text(json.dumps({
         "n_samples": 1, "n_channels": N_HARMONICS,
         "mean": [-50.0] * N_HARMONICS, "std": [10.0] * N_HARMONICS, "config": {},
@@ -205,15 +216,17 @@ def test_mixup_combines_two_chunks(tmp_path):
     ds = SlakhHCQTDataset(tmp_path, "train", chunk_frames=128,
                           train_chunks_per_track=4,
                           augment=aug, seed=7)
-    # With mixup_prob=1, every train sample should mix two random tracks.
-    # The instrument_clip target should typically have >=1 active class,
-    # often more than a single source would produce.
-    n_multi = 0
+    # With mixup_prob=1, every train sample mixes two random tracks. Soft
+    # labels mean the clip target is no longer strictly {0, 1} — and at least
+    # one mix should produce two non-zero classes (mass spread across two
+    # instrument labels).
+    n_multi_class = 0
     for i in range(8):
         sample = ds[i]
-        if sample["instrument_clip"].sum().item() >= 2:
-            n_multi += 1
-    assert n_multi >= 1, "mixup never produced multi-instrument clips"
+        nonzero = (sample["instrument_clip"] > 1e-6).sum().item()
+        if nonzero >= 2:
+            n_multi_class += 1
+    assert n_multi_class >= 1, "mixup never produced multi-instrument clips"
 
 
 if __name__ == "__main__":

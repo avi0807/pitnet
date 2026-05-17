@@ -115,10 +115,13 @@ class LossConfig:
     inst_pos_weight: float = 2.0
     onset_focal_gamma: float = 1.0
     onset_focal_alpha: float = 0.75
+    offset_focal_gamma: float = 1.0   # offsets share onset-style imbalance
+    offset_focal_alpha: float = 0.75
 
     # Per-task loss weights in the total objective.
     w_note: float = 1.0
     w_onset: float = 1.0
+    w_offset: float = 1.0
     w_inst_frame: float = 1.5         # primary target for "instrument detection"
     w_inst_clip: float = 0.5
 
@@ -202,7 +205,8 @@ class PITNetLitModule(L.LightningModule):
         # Optional homoscedastic uncertainty weighting params (Kendall 2018):
         # log(sigma^2) per task. Loss term: 0.5 * exp(-log_var) * L + 0.5 * log_var.
         if loss_cfg.uncertainty_weighting:
-            self.log_vars = nn.Parameter(torch.zeros(4))  # [note, onset, inst_f, inst_c]
+            # [note, onset, offset, inst_frame, inst_clip]
+            self.log_vars = nn.Parameter(torch.zeros(5))
         else:
             self.log_vars = None
 
@@ -218,10 +222,12 @@ class PITNetLitModule(L.LightningModule):
 
         self.train_f1_note = _frame_pitch_metric()
         self.train_f1_onset = _frame_pitch_metric()
+        self.train_f1_offset = _frame_pitch_metric()
         self.train_f1_inst = _frame_inst_metric()
 
         self.val_f1_note = _frame_pitch_metric()
         self.val_f1_onset = _frame_pitch_metric()
+        self.val_f1_offset = _frame_pitch_metric()
         self.val_f1_inst = _frame_inst_metric()
         self.val_f1_inst_clip = MultilabelF1Score(
             num_labels=N_INSTRUMENTS, threshold=threshold, average="macro"
@@ -229,6 +235,7 @@ class PITNetLitModule(L.LightningModule):
 
         self.test_f1_note = _frame_pitch_metric()
         self.test_f1_onset = _frame_pitch_metric()
+        self.test_f1_offset = _frame_pitch_metric()
         self.test_f1_inst = _frame_inst_metric()
         self.test_f1_inst_clip = MultilabelF1Score(
             num_labels=N_INSTRUMENTS, threshold=threshold, average="macro"
@@ -255,6 +262,11 @@ class PITNetLitModule(L.LightningModule):
             gamma=self.loss_cfg.onset_focal_gamma,
             alpha=self.loss_cfg.onset_focal_alpha,
         )
+        l_offset = focal_bce_with_logits(
+            out["offset"], batch["offset"],
+            gamma=self.loss_cfg.offset_focal_gamma,
+            alpha=self.loss_cfg.offset_focal_alpha,
+        )
         l_inst_frame = F.binary_cross_entropy_with_logits(
             out["instrument"], batch["instrument"],
             pos_weight=self.inst_pos_weight,
@@ -266,6 +278,7 @@ class PITNetLitModule(L.LightningModule):
         return {
             "note": l_note,
             "onset": l_onset,
+            "offset": l_offset,
             "inst_frame": l_inst_frame,
             "inst_clip": l_inst_clip,
         }
@@ -273,8 +286,7 @@ class PITNetLitModule(L.LightningModule):
     def _combine_losses(self, losses: dict[str, torch.Tensor]) -> torch.Tensor:
         cfg = self.loss_cfg
         if self.log_vars is not None:
-            # Homoscedastic uncertainty: 0.5 * exp(-s) * L + 0.5 * s.
-            keys = ("note", "onset", "inst_frame", "inst_clip")
+            keys = ("note", "onset", "offset", "inst_frame", "inst_clip")
             total = 0.0
             for i, k in enumerate(keys):
                 s = self.log_vars[i]
@@ -283,6 +295,7 @@ class PITNetLitModule(L.LightningModule):
         return (
             cfg.w_note * losses["note"]
             + cfg.w_onset * losses["onset"]
+            + cfg.w_offset * losses["offset"]
             + cfg.w_inst_frame * losses["inst_frame"]
             + cfg.w_inst_clip * losses["inst_clip"]
         )
@@ -298,10 +311,12 @@ class PITNetLitModule(L.LightningModule):
         with torch.no_grad():
             note_p = torch.sigmoid(out["note"])
             onset_p = torch.sigmoid(out["onset"])
+            offset_p = torch.sigmoid(out["offset"])
             inst_p = torch.sigmoid(out["instrument"])
 
             self.train_f1_note.update(note_p, batch["note"].int())
             self.train_f1_onset.update(onset_p, batch["onset"].int())
+            self.train_f1_offset.update(offset_p, batch["offset"].int())
             self.train_f1_inst.update(
                 inst_p.reshape(-1, N_INSTRUMENTS),
                 batch["instrument"].reshape(-1, N_INSTRUMENTS).int(),
@@ -313,7 +328,7 @@ class PITNetLitModule(L.LightningModule):
             self.log(f"train/loss_{k}", v, on_step=False, on_epoch=True)
 
         if self.log_vars is not None:
-            for i, k in enumerate(("note", "onset", "inst_frame", "inst_clip")):
+            for i, k in enumerate(("note", "onset", "offset", "inst_frame", "inst_clip")):
                 self.log(f"train/log_var_{k}", self.log_vars[i],
                          on_step=False, on_epoch=True)
 
@@ -322,9 +337,11 @@ class PITNetLitModule(L.LightningModule):
     def on_train_epoch_end(self):
         self.log("train/f1_note", self.train_f1_note.compute(), prog_bar=False)
         self.log("train/f1_onset", self.train_f1_onset.compute(), prog_bar=False)
+        self.log("train/f1_offset", self.train_f1_offset.compute(), prog_bar=False)
         self.log("train/f1_inst_frame", self.train_f1_inst.compute(), prog_bar=False)
         self.train_f1_note.reset()
         self.train_f1_onset.reset()
+        self.train_f1_offset.reset()
         self.train_f1_inst.reset()
 
     # -- validation step ---------------------------------------------------
@@ -336,11 +353,13 @@ class PITNetLitModule(L.LightningModule):
 
         note_p = torch.sigmoid(out["note"])
         onset_p = torch.sigmoid(out["onset"])
+        offset_p = torch.sigmoid(out["offset"])
         inst_p = torch.sigmoid(out["instrument"])
         clip_p = torch.sigmoid(out["instrument_clip"])
 
         self.val_f1_note.update(note_p, batch["note"].int())
         self.val_f1_onset.update(onset_p, batch["onset"].int())
+        self.val_f1_offset.update(offset_p, batch["offset"].int())
         self.val_f1_inst.update(
             inst_p.reshape(-1, N_INSTRUMENTS),
             batch["instrument"].reshape(-1, N_INSTRUMENTS).int(),
@@ -355,17 +374,20 @@ class PITNetLitModule(L.LightningModule):
     def on_validation_epoch_end(self):
         f1_note = self.val_f1_note.compute()
         f1_onset = self.val_f1_onset.compute()
+        f1_offset = self.val_f1_offset.compute()
         f1_inst = self.val_f1_inst.compute()
         f1_clip = self.val_f1_inst_clip.compute()
 
         # Primary checkpoint metric: instrument frame F1 (the project goal).
-        self.log("val/f1_note",       f1_note,  prog_bar=False)
-        self.log("val/f1_onset",      f1_onset, prog_bar=False)
-        self.log("val/f1_inst_frame", f1_inst,  prog_bar=True)
-        self.log("val/f1_inst_clip",  f1_clip,  prog_bar=False)
+        self.log("val/f1_note",       f1_note,   prog_bar=False)
+        self.log("val/f1_onset",      f1_onset,  prog_bar=False)
+        self.log("val/f1_offset",     f1_offset, prog_bar=False)
+        self.log("val/f1_inst_frame", f1_inst,   prog_bar=True)
+        self.log("val/f1_inst_clip",  f1_clip,   prog_bar=False)
 
         self.val_f1_note.reset()
         self.val_f1_onset.reset()
+        self.val_f1_offset.reset()
         self.val_f1_inst.reset()
         self.val_f1_inst_clip.reset()
 
@@ -375,11 +397,13 @@ class PITNetLitModule(L.LightningModule):
         out = self(batch["hcqt"])
         note_p = torch.sigmoid(out["note"])
         onset_p = torch.sigmoid(out["onset"])
+        offset_p = torch.sigmoid(out["offset"])
         inst_p = torch.sigmoid(out["instrument"])
         clip_p = torch.sigmoid(out["instrument_clip"])
 
         self.test_f1_note.update(note_p, batch["note"].int())
         self.test_f1_onset.update(onset_p, batch["onset"].int())
+        self.test_f1_offset.update(offset_p, batch["offset"].int())
         self.test_f1_inst.update(
             inst_p.reshape(-1, N_INSTRUMENTS),
             batch["instrument"].reshape(-1, N_INSTRUMENTS).int(),
@@ -389,10 +413,12 @@ class PITNetLitModule(L.LightningModule):
     def on_test_epoch_end(self):
         self.log("test/f1_note",       self.test_f1_note.compute())
         self.log("test/f1_onset",      self.test_f1_onset.compute())
+        self.log("test/f1_offset",     self.test_f1_offset.compute())
         self.log("test/f1_inst_frame", self.test_f1_inst.compute())
         self.log("test/f1_inst_clip",  self.test_f1_inst_clip.compute())
         self.test_f1_note.reset()
         self.test_f1_onset.reset()
+        self.test_f1_offset.reset()
         self.test_f1_inst.reset()
         self.test_f1_inst_clip.reset()
 
@@ -467,6 +493,7 @@ def parse_args() -> argparse.Namespace:
     # --- Loss weighting ---
     p.add_argument("--w_note", type=float, default=1.0)
     p.add_argument("--w_onset", type=float, default=1.0)
+    p.add_argument("--w_offset", type=float, default=1.0)
     p.add_argument("--w_inst_frame", type=float, default=1.5)
     p.add_argument("--w_inst_clip", type=float, default=0.5)
     p.add_argument("--note_pos_weight", type=float, default=4.0)
@@ -478,6 +505,8 @@ def parse_args() -> argparse.Namespace:
                         "instrument heads use per-class pos_weight from that file.")
     p.add_argument("--onset_focal_gamma", type=float, default=1.0)
     p.add_argument("--onset_focal_alpha", type=float, default=0.75)
+    p.add_argument("--offset_focal_gamma", type=float, default=1.0)
+    p.add_argument("--offset_focal_alpha", type=float, default=0.75)
     p.add_argument("--uncertainty_weighting", action="store_true",
                    help="Use homoscedastic uncertainty weighting (Kendall 2018) "
                         "instead of fixed task weights.")
@@ -530,8 +559,11 @@ def main() -> int:
         inst_pos_weight=args.inst_pos_weight,
         onset_focal_gamma=args.onset_focal_gamma,
         onset_focal_alpha=args.onset_focal_alpha,
+        offset_focal_gamma=args.offset_focal_gamma,
+        offset_focal_alpha=args.offset_focal_alpha,
         w_note=args.w_note,
         w_onset=args.w_onset,
+        w_offset=args.w_offset,
         w_inst_frame=args.w_inst_frame,
         w_inst_clip=args.w_inst_clip,
         uncertainty_weighting=args.uncertainty_weighting,
@@ -581,7 +613,7 @@ def main() -> int:
         filename="best",
         monitor="val/f1_inst_frame",
         mode="max",
-        save_top_k=1,
+        save_top_k=3,
         save_last=True,
         save_weights_only=False,
         verbose=True,

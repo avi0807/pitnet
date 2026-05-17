@@ -67,8 +67,8 @@ def predict_track(
     std: np.ndarray,
     device: torch.device,
     chunk_frames: int = 512,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Predict (note_probs, onset_probs) for a full track.
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Predict (note_probs, onset_probs, offset_probs) for a full track.
 
     We chunk the time axis to keep memory bounded but emit results for the
     whole track. Chunks are non-overlapping at this length (variable T is fine).
@@ -81,6 +81,7 @@ def predict_track(
     T = hcqt_full.shape[0]
     note_p = np.zeros((T, N_PITCHES), dtype=np.float32)
     onset_p = np.zeros((T, N_PITCHES), dtype=np.float32)
+    offset_p = np.zeros((T, N_PITCHES), dtype=np.float32)
 
     autocast_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
     for s in range(0, T, chunk_frames):
@@ -92,8 +93,10 @@ def predict_track(
             out = model(x)
         note_p[s:e] = torch.sigmoid(out["note"]).float().cpu().numpy()[0]
         onset_p[s:e] = torch.sigmoid(out["onset"]).float().cpu().numpy()[0]
+        if "offset" in out:
+            offset_p[s:e] = torch.sigmoid(out["offset"]).float().cpu().numpy()[0]
 
-    return note_p, onset_p
+    return note_p, onset_p, offset_p
 
 
 # ============================================================================
@@ -103,40 +106,124 @@ def predict_track(
 def decode_notes_pred(
     note_probs: np.ndarray,             # (T, P)
     onset_probs: np.ndarray,            # (T, P)
-    note_thr: float,
-    onset_thr: float,
+    note_thr,                           # float OR (P,) array
+    onset_thr,                          # float OR (P,) array
     min_off_frames: int = 1,
     frames_per_sec: float = DEFAULT_SR / DEFAULT_HOP,
     fmin_midi: int = DEFAULT_FMIN_MIDI,
+    note_smooth_window: int = 0,
+    offset_probs: Optional[np.ndarray] = None,    # (T, P) optional
+    offset_thr=None,                              # float or (P,) optional
+    decoder_mode: str = "auto",                   # "auto", "offset_head", "frame_falloff", "hybrid"
+    offset_thr_floor: float = 0.5,                # decoder-side floor on offset_thr
 ) -> tuple[np.ndarray, np.ndarray]:
     """Onset-anchored decoder: returns (intervals, pitches).
 
     intervals : (N, 2) start/end seconds.
     pitches   : (N,) MIDI numbers.
+
+    Per-pitch thresholds are supported by passing arrays of shape (P,).
+
+    Decoder modes
+    -------------
+    - "frame_falloff": legacy. Walk forward while `note_prob >= note_thr`,
+      end the note after `min_off_frames` frames below threshold.
+      Robust but imprecise.
+    - "offset_head": end the note at the first frame with
+      `offset_prob >= max(offset_thr, offset_thr_floor)`. Precise when the
+      offset head fires cleanly, but if it misses, the note runs to
+      end-of-clip.
+    - "hybrid": use BOTH signals. End the note when EITHER (a) an offset
+      peak is detected OR (b) frame_prob has been below note_thr for
+      `min_off_frames`. Whichever fires first wins.
+    - "auto": picks "hybrid" if offset_probs given else "frame_falloff".
+
+    Note on offset_thr_floor
+    ------------------------
+    Per-pitch offset thresholds calibrated on per-frame F1 are much lower
+    than ideal for decoder use, because per-frame F1 is satisfied by *any*
+    correct frame inside a multi-frame offset pulse. For decoder behavior
+    we want the offset head to fire only on *strong* peaks, so we apply a
+    floor (default 0.5). Setting `offset_thr_floor=0` reverts to the raw
+    calibrated thresholds.
+
+    `note_smooth_window` applies a median filter to note_probs along time
+    before decoding (legacy / hybrid only).
     """
     T, P = note_probs.shape
+
+    # Broadcast thresholds to (P,).
+    note_thr_arr = np.broadcast_to(np.asarray(note_thr, dtype=np.float32), (P,))
+    onset_thr_arr = np.broadcast_to(np.asarray(onset_thr, dtype=np.float32), (P,))
+
+    has_offset = offset_probs is not None and offset_thr is not None
+    if has_offset:
+        offset_thr_arr = np.broadcast_to(
+            np.asarray(offset_thr, dtype=np.float32), (P,)).copy()
+        # Apply the decoder-side floor.
+        if offset_thr_floor > 0:
+            offset_thr_arr = np.maximum(offset_thr_arr, offset_thr_floor)
+
+    # Resolve decoder mode.
+    if decoder_mode == "auto":
+        decoder_mode = "hybrid" if has_offset else "frame_falloff"
+    if decoder_mode in ("offset_head", "hybrid") and not has_offset:
+        raise ValueError(
+            f"decoder_mode={decoder_mode!r} needs offset_probs and offset_thr")
+
+    # Median-filter note_probs along time for cleaner offsets (legacy / hybrid).
+    if note_smooth_window > 1 and decoder_mode in ("frame_falloff", "hybrid"):
+        smooth = _median_filter_time(note_probs, note_smooth_window)
+    else:
+        smooth = note_probs
+
     intervals: list[tuple[float, float]] = []
     midi_pitches: list[int] = []
 
     for p in range(P):
-        on = onset_probs[:, p] >= onset_thr
-        active = note_probs[:, p] >= note_thr
+        on = onset_probs[:, p] >= onset_thr_arr[p]
+        if has_offset:
+            off = offset_probs[:, p] >= offset_thr_arr[p]
+        if decoder_mode in ("frame_falloff", "hybrid"):
+            active = smooth[:, p] >= note_thr_arr[p]
         i = 0
         while i < T:
             if on[i]:
                 start = i
-                # Walk forward while the note remains active (or grace period).
-                off_count = 0
-                j = i + 1
-                while j < T:
-                    if active[j]:
-                        off_count = 0
-                    else:
-                        off_count += 1
-                        if off_count >= min_off_frames:
+                if decoder_mode == "offset_head":
+                    j = start + 1
+                    while j < T and not off[j]:
+                        j += 1
+                    end = j
+                elif decoder_mode == "frame_falloff":
+                    off_count = 0
+                    j = start + 1
+                    while j < T:
+                        if active[j]:
+                            off_count = 0
+                        else:
+                            off_count += 1
+                            if off_count >= min_off_frames:
+                                break
+                        j += 1
+                    end = j - off_count
+                else:  # hybrid
+                    off_count = 0
+                    j = start + 1
+                    end = T
+                    while j < T:
+                        # Either signal can declare the offset.
+                        if off[j]:
+                            end = j
                             break
-                    j += 1
-                end = j - off_count
+                        if active[j]:
+                            off_count = 0
+                        else:
+                            off_count += 1
+                            if off_count >= min_off_frames:
+                                end = j - off_count + 1
+                                break
+                        j += 1
                 if end > start:
                     intervals.append((start / frames_per_sec, end / frames_per_sec))
                     midi_pitches.append(fmin_midi + p)
@@ -147,6 +234,19 @@ def decode_notes_pred(
     if not intervals:
         return np.zeros((0, 2), dtype=np.float32), np.zeros((0,), dtype=np.int64)
     return np.asarray(intervals, dtype=np.float32), np.asarray(midi_pitches, dtype=np.int64)
+
+
+def _median_filter_time(x: np.ndarray, window: int) -> np.ndarray:
+    """Median filter along axis 0. (T, P) -> (T, P), edge-padded."""
+    if window <= 1:
+        return x
+    half = window // 2
+    pad = ((half, half),) + ((0, 0),) * (x.ndim - 1)
+    padded = np.pad(x, pad, mode="edge")
+    out = np.empty_like(x)
+    for i in range(x.shape[0]):
+        out[i] = np.median(padded[i:i + window], axis=0)
+    return out
 
 
 def decode_notes_truth(
@@ -240,9 +340,27 @@ def main() -> int:
     ap.add_argument("--onset_thr", type=float, default=None)
     ap.add_argument("--thresholds", default=None,
                     help="Optional JSON from calibrate_thresholds.py. Overrides "
-                         "--note_thr / --onset_thr.")
+                         "--note_thr / --onset_thr. Supports both scalar and "
+                         "per-pitch thresholds.")
     ap.add_argument("--min_off_frames", type=int, default=1,
                     help="Frames below note_thr before declaring offset.")
+    ap.add_argument("--note_smooth_window", type=int, default=0,
+                    help="Median filter (frames) on note_probs before offset "
+                         "detection. Empirically didn't help our model — "
+                         "kept here for ablation. 0 = disabled.")
+    ap.add_argument("--decoder", choices=("auto", "offset_head", "frame_falloff", "hybrid"),
+                    default="frame_falloff",
+                    help="Note end detection. "
+                         "'frame_falloff' (default) walks forward while note_prob >= note_thr — "
+                         "empirically best on Slakh test. "
+                         "'offset_head' uses the trained offset head (under-performs on this model). "
+                         "'hybrid' uses both with offset_thr_floor (also under-performs). "
+                         "'auto' picks 'hybrid' if offset thresholds are present.")
+    ap.add_argument("--offset_thr_floor", type=float, default=0.5,
+                    help="Decoder-side floor on offset thresholds. The "
+                         "frame-F1-calibrated values are too permissive for "
+                         "decoding (they fire on noise). Default 0.5 — the "
+                         "offset head must produce a confident peak.")
     ap.add_argument("--max_tracks", type=int, default=None,
                     help="Optional cap for quick checks.")
     args = ap.parse_args()
@@ -257,15 +375,38 @@ def main() -> int:
         print(f"ERROR: checkpoint not found at {ckpt_path}", file=sys.stderr)
         return 1
 
-    # Resolve thresholds.
+    # Resolve thresholds. The JSON's note/onset entries may be scalars (legacy)
+    # or per-pitch arrays of length 88 (current). decode_notes_pred handles both.
     note_thr = args.note_thr if args.note_thr is not None else 0.5
     onset_thr = args.onset_thr if args.onset_thr is not None else 0.5
+    offset_thr = None
     if args.thresholds:
         payload = json.loads(Path(args.thresholds).read_text())
-        note_thr = float(payload["note"])
-        onset_thr = float(payload["onset"])
+        note_thr = payload["note"]
+        onset_thr = payload["onset"]
+        if isinstance(note_thr, list):
+            note_thr = np.asarray(note_thr, dtype=np.float32)
+        if isinstance(onset_thr, list):
+            onset_thr = np.asarray(onset_thr, dtype=np.float32)
+        if "offset" in payload:
+            offset_thr = payload["offset"]
+            if isinstance(offset_thr, list):
+                offset_thr = np.asarray(offset_thr, dtype=np.float32)
 
-    print(f"Decoding thresholds: note_thr={note_thr:.3f} onset_thr={onset_thr:.3f}")
+    if isinstance(note_thr, np.ndarray):
+        msg = (f"Decoding thresholds: note (per-pitch, mean={note_thr.mean():.3f}) "
+               f"onset (per-pitch, mean={onset_thr.mean():.3f})")
+        if offset_thr is not None:
+            mean_off = (offset_thr.mean() if isinstance(offset_thr, np.ndarray)
+                        else offset_thr)
+            msg += f" offset (mean={mean_off:.3f})"
+        else:
+            msg += "  (offset head: not used; falling back to frame-falloff)"
+        msg += f"  smoothing={args.note_smooth_window}f"
+        print(msg)
+    else:
+        print(f"Decoding thresholds: note_thr={note_thr:.3f} "
+              f"onset_thr={onset_thr:.3f}  smoothing={args.note_smooth_window}f")
 
     device = torch.device(args.device)
     print(f"Loading {ckpt_path}")
@@ -285,12 +426,17 @@ def main() -> int:
 
     per_track: list[dict] = []
     for td in tqdm(track_dirs, desc="mir_eval", unit="track"):
-        note_p, onset_p = predict_track(
+        note_p, onset_p, offset_p = predict_track(
             lit.model, td, mean, std, device, chunk_frames=512,
         )
         pred_int, pred_p = decode_notes_pred(
             note_p, onset_p, note_thr=note_thr, onset_thr=onset_thr,
             min_off_frames=args.min_off_frames,
+            note_smooth_window=args.note_smooth_window,
+            offset_probs=(offset_p if offset_thr is not None else None),
+            offset_thr=offset_thr,
+            decoder_mode=args.decoder,
+            offset_thr_floor=args.offset_thr_floor,
         )
         nt = np.asarray(np.load(td / "note_targets.npy", mmap_mode="r"),
                         dtype=np.float32).reshape(-1, N_PITCHES)
@@ -313,8 +459,14 @@ def main() -> int:
         }
 
     summary = {
-        "thresholds": {"note": note_thr, "onset": onset_thr,
-                       "min_off_frames": args.min_off_frames},
+        "thresholds": {
+            "note": note_thr.tolist() if isinstance(note_thr, np.ndarray) else note_thr,
+            "onset": onset_thr.tolist() if isinstance(onset_thr, np.ndarray) else onset_thr,
+            "offset": (offset_thr.tolist() if isinstance(offset_thr, np.ndarray)
+                       else offset_thr),
+            "min_off_frames": args.min_off_frames,
+            "note_smooth_window": args.note_smooth_window,
+        },
         "split": args.split,
         "n_tracks": len(per_track),
         "onset_only": agg("onset"),

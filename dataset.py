@@ -114,17 +114,18 @@ def _pitch_shift(
     hcqt: np.ndarray,        # (T, F, C)
     note: np.ndarray,        # (T, P)
     onset: np.ndarray,       # (T, P)
+    offset: np.ndarray,      # (T, P)
     semitones: int,
     bins_per_semitone: int = BINS_PER_SEMITONE,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Shift HCQT frequency axis and pitch label axes by `semitones`.
 
     Vacated bins / pitch slots are zero-filled in the input but for HCQT,
     which is dB-scaled, "zero" means full energy — the right floor is the
-    dB floor (-80 dB). Note/onset labels are filled with 0.0 (silence).
+    dB floor (-80 dB). Note/onset/offset labels are filled with 0.0 (silence).
     """
     if semitones == 0:
-        return hcqt, note, onset
+        return hcqt, note, onset, offset
 
     bin_shift = semitones * bins_per_semitone
 
@@ -152,7 +153,12 @@ def _pitch_shift(
                 out[:, :-s] = arr[:, s:]
         return out
 
-    return shifted_hcqt, _shift_label(note, semitones), _shift_label(onset, semitones)
+    return (
+        shifted_hcqt,
+        _shift_label(note, semitones),
+        _shift_label(onset, semitones),
+        _shift_label(offset, semitones),
+    )
 
 
 def _spec_augment(
@@ -374,13 +380,17 @@ class SlakhHCQTDataset(Dataset):
         self,
         track_idx: int,
         start: int,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Slice a (chunk_frames, ...) chunk out of one track. Pads at end if short.
 
         On the mmap layout the slice goes through np.load(mmap_mode='r'), so
         only the relevant pages are read from disk. The on-disk dtypes may be
         compact (float16 hcqt, uint8 targets) — we always cast back to float32
         on the way out so downstream code is dtype-agnostic.
+
+        Returns (hcqt, note, onset, offset, instrument). For backward
+        compatibility, offset_targets.npy is optional: if missing we fall
+        back to a zeros array of the right shape.
         """
         path = self.files[track_idx]
         T_chunk = self.chunk_frames
@@ -392,51 +402,72 @@ class SlakhHCQTDataset(Dataset):
                 "onset": np.load(path / "onset_targets.npy", mmap_mode="r"),
                 "instrument": np.load(path / "instrument_targets.npy", mmap_mode="r"),
             }
+            offset_path = path / "offset_targets.npy"
+            if offset_path.exists():
+                arrs["offset"] = np.load(offset_path, mmap_mode="r")
+            else:
+                arrs["offset"] = None  # filled below
+
             T_full = arrs["hcqt"].shape[0]
             end = start + T_chunk
             if end <= T_full:
                 hcqt = np.array(arrs["hcqt"][start:end])
                 note = np.array(arrs["note"][start:end])
                 onset = np.array(arrs["onset"][start:end])
+                if arrs["offset"] is not None:
+                    offset = np.array(arrs["offset"][start:end])
+                else:
+                    offset = np.zeros_like(onset)
                 inst = np.array(arrs["instrument"][start:end])
             else:
                 hcqt_full = np.array(arrs["hcqt"][start:T_full])
                 note_full = np.array(arrs["note"][start:T_full])
                 onset_full = np.array(arrs["onset"][start:T_full])
+                if arrs["offset"] is not None:
+                    offset_full = np.array(arrs["offset"][start:T_full])
+                else:
+                    offset_full = np.zeros_like(onset_full)
                 inst_full = np.array(arrs["instrument"][start:T_full])
                 pad = T_chunk - hcqt_full.shape[0]
-                # Pad the input with the dB floor; pad targets with zero.
                 hcqt = np.pad(hcqt_full, ((0, pad), (0, 0), (0, 0)),
                               mode="constant", constant_values=DB_FLOOR)
                 note = np.pad(note_full, ((0, pad), (0, 0)), mode="constant")
                 onset = np.pad(onset_full, ((0, pad), (0, 0)), mode="constant")
+                offset = np.pad(offset_full, ((0, pad), (0, 0)), mode="constant")
                 inst = np.pad(inst_full, ((0, pad), (0, 0)), mode="constant")
         else:
             # Legacy npz path. Decompresses the full array; slow.
             with np.load(path) as data:
                 T_full = data["hcqt"].shape[0]
+                has_offset = "offset_targets" in data.files
                 end = start + T_chunk
                 if end <= T_full:
                     hcqt = np.array(data["hcqt"][start:end])
                     note = np.array(data["note_targets"][start:end])
                     onset = np.array(data["onset_targets"][start:end])
                     inst = np.array(data["instrument_targets"][start:end])
+                    offset = (np.array(data["offset_targets"][start:end])
+                              if has_offset else np.zeros_like(onset))
                 else:
                     hcqt_full = np.array(data["hcqt"][start:T_full])
                     note_full = np.array(data["note_targets"][start:T_full])
                     onset_full = np.array(data["onset_targets"][start:T_full])
                     inst_full = np.array(data["instrument_targets"][start:T_full])
+                    offset_full = (np.array(data["offset_targets"][start:T_full])
+                                   if has_offset else np.zeros_like(onset_full))
                     pad = T_chunk - hcqt_full.shape[0]
                     hcqt = np.pad(hcqt_full, ((0, pad), (0, 0), (0, 0)),
                                   mode="constant", constant_values=DB_FLOOR)
                     note = np.pad(note_full, ((0, pad), (0, 0)), mode="constant")
                     onset = np.pad(onset_full, ((0, pad), (0, 0)), mode="constant")
+                    offset = np.pad(offset_full, ((0, pad), (0, 0)), mode="constant")
                     inst = np.pad(inst_full, ((0, pad), (0, 0)), mode="constant")
 
         # Always emit float32 so augmentations + the model see a consistent dtype.
         return (hcqt.astype(np.float32, copy=False),
                 note.astype(np.float32, copy=False),
                 onset.astype(np.float32, copy=False),
+                offset.astype(np.float32, copy=False),
                 inst.astype(np.float32, copy=False))
 
     def _normalize(self, hcqt: np.ndarray) -> np.ndarray:
@@ -467,7 +498,7 @@ class SlakhHCQTDataset(Dataset):
         else:
             start = 0
 
-        hcqt, note, onset, inst = self._load_chunk(track_idx, start)
+        hcqt, note, onset, offset, inst = self._load_chunk(track_idx, start)
 
         if self.augment is not None:
             cfg = self.augment
@@ -475,7 +506,7 @@ class SlakhHCQTDataset(Dataset):
             if cfg.pitch_shift_prob > 0 and rng.random() < cfg.pitch_shift_prob:
                 k = int(rng.integers(-cfg.pitch_shift_max_semitones,
                                      cfg.pitch_shift_max_semitones + 1))
-                hcqt, note, onset = _pitch_shift(hcqt, note, onset, k)
+                hcqt, note, onset, offset = _pitch_shift(hcqt, note, onset, offset, k)
             # Per-harmonic channel masking (in dB space, before gain jitter)
             hcqt = _harmonic_mask(hcqt, cfg, rng)
             # Gain jitter
@@ -483,7 +514,8 @@ class SlakhHCQTDataset(Dataset):
             # SpecAugment freq/time masks
             hcqt = _spec_augment(hcqt, cfg, rng)
 
-        return {"hcqt": hcqt, "note": note, "onset": onset, "instrument": inst}
+        return {"hcqt": hcqt, "note": note, "onset": onset,
+                "offset": offset, "instrument": inst}
 
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
         if self.split == "train":
@@ -503,15 +535,20 @@ class SlakhHCQTDataset(Dataset):
                 amp2 = np.power(10.0, sample2["hcqt"] / 20.0)
                 amp_mix = lam * amp1 + (1.0 - lam) * amp2
                 sample["hcqt"] = (20.0 * np.log10(np.maximum(amp_mix, 1e-8)))
-                # Labels: union (max) for binary tasks. Soft labels via lam blend
-                # are also valid for BCE; max is simpler and matches "this region
-                # contains at least one of the two sources."
-                for k in ("note", "onset", "instrument"):
-                    sample[k] = np.maximum(sample[k], sample2[k])
+                # Labels: linear interpolation (soft labels). Standard mixup,
+                # works correctly with BCE: a frame containing 0.5 piano +
+                # 0.5 strings will train the model to output ~0.5 for each.
+                # Note that for binary 0/1 inputs this collapses cleanly:
+                #   both 1: 1.0; both 0: 0.0; mixed: lam or (1-lam).
+                for k in ("note", "onset", "offset", "instrument"):
+                    sample[k] = (
+                        lam * sample[k] + (1.0 - lam) * sample2[k]
+                    ).astype(np.float32)
         else:
             track_idx, start = self.det_index[idx]
-            hcqt, note, onset, inst = self._load_chunk(track_idx, start)
-            sample = {"hcqt": hcqt, "note": note, "onset": onset, "instrument": inst}
+            hcqt, note, onset, offset, inst = self._load_chunk(track_idx, start)
+            sample = {"hcqt": hcqt, "note": note, "onset": onset,
+                      "offset": offset, "instrument": inst}
 
         hcqt = sample["hcqt"]
 
@@ -523,13 +560,16 @@ class SlakhHCQTDataset(Dataset):
         # (T, F, C) -> (C, T, F) channel-first for Conv2d.
         hcqt_cf = np.transpose(hcqt, (2, 0, 1)).copy()
 
-        # Track-level instrument target: union over time (clip-level any-frame).
-        inst_clip = (sample["instrument"].max(axis=0) > 0.5).astype(np.float32)
+        # Track-level instrument target: take the max over time of the (possibly
+        # soft, after mixup) per-frame target. Keeps soft-label semantics from
+        # mixup: if a frame has 0.5 piano, the clip can have 0.5 piano too.
+        inst_clip = sample["instrument"].max(axis=0).astype(np.float32)
 
         return {
             "hcqt":            torch.from_numpy(hcqt_cf),
             "note":            torch.from_numpy(sample["note"]),
             "onset":           torch.from_numpy(sample["onset"]),
+            "offset":          torch.from_numpy(sample["offset"]),
             "instrument":      torch.from_numpy(sample["instrument"]),
             "instrument_clip": torch.from_numpy(inst_clip),
         }
@@ -662,5 +702,6 @@ if __name__ == "__main__":
           f" min={batch['hcqt'].min():.2f} max={batch['hcqt'].max():.2f}")
     print(f"note positive rate:            {batch['note'].mean():.5f}")
     print(f"onset positive rate:           {batch['onset'].mean():.5f}")
+    print(f"offset positive rate:          {batch['offset'].mean():.5f}")
     print(f"instrument positive rate:      {batch['instrument'].mean():.5f}")
     print(f"instrument_clip positive rate: {batch['instrument_clip'].mean():.5f}")

@@ -43,6 +43,7 @@ class _SyntheticBatchDS(Dataset):
             "hcqt": torch.randn(N_HARMONICS, T, N_BINS, generator=rng),
             "note": torch.zeros(T, N_PITCHES),
             "onset": torch.zeros(T, N_PITCHES),
+            "offset": torch.zeros(T, N_PITCHES),
             "instrument": torch.zeros(T, N_INSTRUMENTS),
             "instrument_clip": torch.zeros(N_INSTRUMENTS),
         }
@@ -133,6 +134,7 @@ def test_uncertainty_weighting_combiner_runs():
     fake = {
         "note": torch.tensor(0.5, requires_grad=True),
         "onset": torch.tensor(0.7, requires_grad=True),
+        "offset": torch.tensor(0.6, requires_grad=True),
         "inst_frame": torch.tensor(0.3, requires_grad=True),
         "inst_clip": torch.tensor(0.2, requires_grad=True),
     }

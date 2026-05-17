@@ -116,14 +116,19 @@ def run_split(
             "instrument":      torch.sigmoid(out["instrument"]).float().cpu().numpy(),
             "instrument_clip": torch.sigmoid(out["instrument_clip"]).float().cpu().numpy(),
         }
+        if "offset" in out:
+            probs["offset"] = torch.sigmoid(out["offset"]).float().cpu().numpy()
         targets = {
             "note":            batch["note"].numpy(),
             "onset":           batch["onset"].numpy(),
             "instrument":      batch["instrument"].numpy(),
             "instrument_clip": batch["instrument_clip"].numpy(),
         }
+        if "offset" in batch:
+            targets["offset"] = batch["offset"].numpy()
         for task, sweep in sweeps.items():
-            sweep.update(probs[task], targets[task])
+            if task in probs and task in targets:
+                sweep.update(probs[task], targets[task])
 
 
 # ============================================================================
@@ -206,13 +211,19 @@ def eval_with_thresholds(
             "instrument":      torch.sigmoid(out["instrument"]).float().cpu().numpy(),
             "instrument_clip": torch.sigmoid(out["instrument_clip"]).float().cpu().numpy(),
         }
+        if "offset" in out:
+            probs["offset"] = torch.sigmoid(out["offset"]).float().cpu().numpy()
         targets = {
             "note":            batch["note"].numpy(),
             "onset":           batch["onset"].numpy(),
             "instrument":      batch["instrument"].numpy(),
             "instrument_clip": batch["instrument_clip"].numpy(),
         }
+        if "offset" in batch:
+            targets["offset"] = batch["offset"].numpy()
         for task in stats:
+            if task not in probs or task not in targets:
+                continue
             # For scalar-thr tasks, reshape to (..., 1) for FixedThreshStats.
             p, t = probs[task], targets[task]
             if stats[task].n == 1 and p.ndim > 1 and p.shape[-1] != 1:
@@ -261,22 +272,32 @@ def main() -> int:
     sweeps = {
         "note":            ThresholdSweep(N_PITCHES, candidates),
         "onset":           ThresholdSweep(N_PITCHES, candidates),
+        "offset":          ThresholdSweep(N_PITCHES, candidates),
         "instrument":      ThresholdSweep(N_INSTRUMENTS, candidates),
         "instrument_clip": ThresholdSweep(N_INSTRUMENTS, candidates),
     }
     run_split(lit, val_loader, device, sweeps)
 
     # Decide threshold strategy per task:
-    #   - Single-binary tasks (note, onset): one global threshold (best micro F1).
-    #   - Multi-label (instrument, instrument_clip): per-class thresholds.
-    note_thr, note_f1 = sweeps["note"].best_micro()
-    onset_thr, onset_f1 = sweeps["onset"].best_micro()
+    #   - All multi-label tasks (note, onset, offset, instrument,
+    #     instrument_clip): per-class thresholds picked by per-class F1.
+    #   For pitch tasks the "class" is a MIDI pitch (88 thresholds);
+    #   for instrument tasks the "class" is an instrument family (17).
+    note_thrs, note_per_pitch_f1 = sweeps["note"].best_per_class()
+    onset_thrs, onset_per_pitch_f1 = sweeps["onset"].best_per_class()
+    offset_thrs, offset_per_pitch_f1 = sweeps["offset"].best_per_class()
     inst_thrs, inst_per_class_f1 = sweeps["instrument"].best_per_class()
     clip_thrs, clip_per_class_f1 = sweeps["instrument_clip"].best_per_class()
 
+    # Macro F1 across the picked thresholds, for reporting.
+    note_macro = float(note_per_pitch_f1.mean())
+    onset_macro = float(onset_per_pitch_f1.mean())
+    offset_macro = float(offset_per_pitch_f1.mean())
+
     thresholds_payload = {
-        "note": float(note_thr),
-        "onset": float(onset_thr),
+        "note": note_thrs.astype(float).tolist(),       # length 88
+        "onset": onset_thrs.astype(float).tolist(),     # length 88
+        "offset": offset_thrs.astype(float).tolist(),   # length 88
         "instrument": inst_thrs.astype(float).tolist(),
         "instrument_clip": clip_thrs.astype(float).tolist(),
         "instrument_names": INSTRUMENT_NAMES,
@@ -287,9 +308,13 @@ def main() -> int:
     print(f"\nSaved {thr_path}")
 
     # ---- Pretty-print calibrated thresholds ----
-    print("\nCalibrated thresholds (from val F1):")
-    print(f"  note:  thr={note_thr:.3f}  micro_f1={note_f1:.4f}")
-    print(f"  onset: thr={onset_thr:.3f}  micro_f1={onset_f1:.4f}")
+    print("\nCalibrated per-class thresholds (from val F1):")
+    print(f"  note:   per-pitch (88), macro F1 = {note_macro:.4f}, "
+          f"min thr = {note_thrs.min():.3f}, max thr = {note_thrs.max():.3f}")
+    print(f"  onset:  per-pitch (88), macro F1 = {onset_macro:.4f}, "
+          f"min thr = {onset_thrs.min():.3f}, max thr = {onset_thrs.max():.3f}")
+    print(f"  offset: per-pitch (88), macro F1 = {offset_macro:.4f}, "
+          f"min thr = {offset_thrs.min():.3f}, max thr = {offset_thrs.max():.3f}")
     print(f"\n{'class':<18}{'inst_thr':>10}{'inst_f1':>10}{'clip_thr':>12}{'clip_f1':>10}")
     print("-" * 60)
     for i, name in enumerate(INSTRUMENT_NAMES):
@@ -309,15 +334,18 @@ def main() -> int:
     test_metrics = eval_with_thresholds(
         lit, test_loader, device,
         thresholds={
-            "note": note_thr,
-            "onset": onset_thr,
+            "note": note_thrs,
+            "onset": onset_thrs,
+            "offset": offset_thrs,
             "instrument": inst_thrs,
             "instrument_clip": clip_thrs,
         },
     )
 
     print("\nHeadline (test, calibrated):")
-    for task in ("note", "onset", "instrument", "instrument_clip"):
+    for task in ("note", "onset", "offset", "instrument", "instrument_clip"):
+        if task not in test_metrics:
+            continue
         m = test_metrics[task]
         macro = m["macro"]; micro = m["micro"]
         print(f"  {task:<18} macro_f1={_fmt_pct(macro['f1'])}  "
